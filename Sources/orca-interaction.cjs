@@ -3,7 +3,10 @@
 const path = require('node:path');
 const {createHash} = require('node:crypto');
 const app = '/Applications/Orca.app';
-const {RuntimeClient} = require(path.join(app,'Contents/Resources/app.asar/out/cli/runtime/client.js'));
+const cliBase = process.versions.electron ? 'app.asar/out' : 'app.asar.unpacked/out';
+const environmentStore = require(path.join(app,'Contents/Resources',cliBase,'shared/remote-runtime/host-store/runtime-environment-store-execution.js'));
+environmentStore.useInlineEnvironmentStoreForCli(); // Same supported bootstrap as Orca's CLI.
+const {RuntimeClient} = require(path.join(app,'Contents/Resources',cliBase,'cli/runtime/client.js'));
 for (const key of Object.keys(process.env)) if (key.startsWith('ORCA_')) delete process.env[key];
 const clients = new Map();
 function client(host) {
@@ -44,7 +47,20 @@ async function readSession(target) {
   const {host,sessionId}=target;
   const shown=await rpc(host,'agent.show',{id:'orca_session_id:'+sessionId});
   if (shown.kind!=='chat' || shown.orcaSessionId!==sessionId || !shown.places?.length) return {...target,supported:false,reason:'Terminal or closed session: handle it in Orca.',requests:[]};
-  const history=await rpc(host,'agentSession.history',{sessionId,direction:'tail',limit:1});
+  let history;
+  try { history=await rpc(host,'agentSession.history',{sessionId,direction:'tail',limit:1}); }
+  catch(error) {
+    // Older paired runtimes expose the supported high-level agent verbs but not
+    // full structured journal RPCs. Only a settled chat with a current assistant
+    // message and no pending approval/question may use plain text compatibility.
+    if(!['structured_agent_session_unsupported','method_not_found'].includes(error.code) && !/structured_agent_session_unsupported/.test(error.message||'')) throw error;
+    const read=await rpc(host,'agent.read',{id:'orca_session_id:'+sessionId,limit:100});
+    const messages=(read.entries||[]).filter(e=>e.kind==='message' && e.text);
+    const last=messages.at(-1);
+    if(read.state!=='done' || last?.role!=='assistant' || last.shortened || (read.entries||[]).some(e=>e.pending)) throw new Error('No safe current chat reply. Open Orca.');
+    const waitingKey=createHash('sha256').update(last.text).digest('hex');
+    return {...target,supported:true,compatibility:'agent-send',epoch:'compat:'+sessionId,fence:1,waitingKey,requests:[],canSend:true,working:false};
+  }
   const p=history.page;
   if (!p || !Number.isInteger(p.fence) || p.fence<1 || !p.epoch) throw new Error('Session authority unavailable.');
   let ids=p.actionablePromptIds;
@@ -104,6 +120,14 @@ async function act(input) {
         if (!item.body.options.some(o=>o.id===input.optionId)) throw new Error('Option not offered.');
       } else if (!validAnswers(item.body,input.answers)) throw new Error('Answers do not match this form.');
     } else if (!current.canSend || current.waitingKey!==input.waitingKey) throw new Error('No matching waiting chat input; refresh or open Orca.');
+    if(input.compatibility==='agent-send') {
+      if(input.action!=='send' || current.compatibility!=='agent-send') throw new Error('Compatibility is text-only.');
+      if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(input.requestId||'')) throw new Error('Missing compatible receipt identity.');
+      const result=(await client(target.host).call('agent.send',{id:'orca_session_id:'+target.sessionId,text:input.text},{orchestrationRequestId:input.requestId,...(input.retry?{orchestrationReplayOnly:true}:{})})).result;
+      if(result.status!=='accepted' || result.receipt?.orcaSessionId!==target.sessionId) throw new Error('Message not accepted.');
+      return {accepted:true,status:result.receipt.delivery==='admitted_queued'?'queued':'accepted'};
+    }
+    if(current.compatibility) throw new Error('Refresh to use the supported compatibility route.');
   }
   const envelope={sessionId:target.sessionId,clientOperationId:operation,expectedRuntimeFence:input.fence,payloadFingerprint:fingerprint(digestMethod,target.sessionId,fields)};
   const result=await rpc(target.host,method,{envelope,...fields});

@@ -36,6 +36,8 @@ struct AgentRow: Identifiable, Codable {
     var tool: String
     var updatedAt: Date?
     var children: [AgentRow]
+    var replyNeeded = false
+    var replyCheckError: String? = nil
     var flattened: [AgentRow] { [self] + children.flatMap(\.flattened) }
 }
 struct WorkspaceRow: Identifiable, Codable {
@@ -108,13 +110,17 @@ struct DashboardSnapshot: Codable {
     func botActivity(_ bot: BotRow) -> Activity {
         guard host(bot.host)?.reachable == true else { return .unknown }
         let w = botWorkspaces(bot)
+        if w.contains(where:{ $0.allAgents.contains(where: { $0.replyNeeded }) }) { return .attention }
         return Activity.aggregate(w.map(\.activity), fallback: host(bot.host)?.truncated == true ? .unknown : .idle)
     }
 }
 extension DashboardSnapshot {
     func conversation(for bot: BotRow) -> ConversationSummary? {
-        let agent = botWorkspaces(bot).compactMap(\.latestAgent).max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
+        let botAgents = botWorkspaces(bot).flatMap(\.allAgents)
+        let awaiting = botAgents.filter { $0.replyNeeded || $0.activity == .attention }
+        let agent = (awaiting.isEmpty ? botAgents : awaiting).max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
         let workspaceConversation = agent.map { ConversationSummary(sessionId: $0.id, title: $0.name, asked: $0.task, said: $0.reply, updatedAt: $0.updatedAt, fullReply: $0.fullReply) }
+        if let agent,agent.replyNeeded { return workspaceConversation }
         let candidates = [bot.conversation, workspaceConversation].compactMap { $0 }
         return candidates.max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
     }
@@ -191,6 +197,31 @@ private func recentQuestion(_ agent: [String: Any]) -> String {
         return text(agent["taskTitle"])
     }
     return firstText(agent["prompt"],agent["taskTitle"])
+}
+
+enum ReplyNeedDetector {
+    // Explicit requests in the current assistant reply only. This is a hint,
+    // never a provider permission decision or synthetic set of choices.
+    static func needsReply(_ reply:String) -> Bool {
+        let tail = String(reply.suffix(2200))
+            .replacingOccurrences(of:#"```[\s\S]*?```"#,with:"",options:.regularExpression)
+        let patterns = [
+            #"(?:等你|等待你|等您|等待您|需要你|需要您|请你|请您).{0,14}(?:确认|授权|批准|选择|回复|回答|点头)"#,
+            #"(?:需|需要).{0,8}(?:点头|确认|授权).{0,6}(?:才|后).{0,4}(?:动|执行|继续)"#,
+            #"(?:授权|确认).{0,24}(?:等你选|等待选择|等待回复)"#,
+            #"(?:要不要|是否授权|是否允许|是否同意|你希望|你想先|请选择|请回复|可以继续吗|是否继续)"#,
+            #"(?i)(?:awaiting|waiting for|need|please provide).{0,20}(?:your approval|your confirmation|your input|your reply)"#,
+            #"(?i)(?:would you like me to|shall I proceed|may I proceed|do you want me to)"#
+        ]
+        return patterns.contains { tail.range(of:$0,options:.regularExpression) != nil }
+    }
+    static func currentReply(_ r:[String:Any]) -> String? {
+        guard Activity.from(r["state"] as? String) == .done,
+              let entries = r["entries"] as? [[String:Any]] else { return nil }
+        let messages = entries.filter { $0["kind"] as? String == "message" && $0["text"] is String }
+        guard let last = messages.last,last["role"] as? String == "assistant",last["shortened"] as? Bool != true else { return nil }
+        return last["text"] as? String
+    }
 }
 
 enum SnapshotParser {
@@ -333,6 +364,7 @@ final class SnapshotLoader {
     private var botsAt: Date?
     private var rosterError: String?
     private var discoveryError: String?
+    private var replyChecks: [String:(signature:String,reply:String?,checkedAt:Date,error:Bool)] = [:]
     init(cli: CLIClient = CLIClient()) { self.cli = cli }
     // Called on a single serial background queue; CLI inventory queries run with concurrency <= 3.
     func load(previous: DashboardSnapshot, forceDiscovery: Bool = false) -> DashboardSnapshot {
@@ -392,6 +424,39 @@ final class SnapshotLoader {
                 next.bots[index].conversation = try SnapshotParser.latestChat(r)
                 next.bots[index].conversationError = nil
             } catch { next.bots[index].conversationError = error.localizedDescription }
+        }
+        // Read the complete newest assistant reply for settled Bot-owned sessions.
+        // Inventory snippets are heads: approval questions often appear at the end.
+        // Cache by current session activity and prompt/reply head; retry failures.
+        func checkReply(_ agent:inout AgentRow,host:String) {
+            if agent.activity == .done {
+                let key = host + ":" + agent.id
+                let signature = String(agent.updatedAt?.timeIntervalSince1970 ?? 0) + agent.task + agent.reply
+                let cached = replyChecks[key]
+                let reusable = cached?.signature == signature && Date().timeIntervalSince(cached!.checkedAt) < (cached?.error == false ? 60 : 30)
+                if !reusable {
+                    do {
+                        let r = try cli.call(["agent","read","orca_session_id:"+agent.id,"--limit","100"],host:host)
+                        replyChecks[key] = (signature,ReplyNeedDetector.currentReply(r),Date(),false)
+                    } catch { replyChecks[key] = (signature,nil,Date(),true) }
+                }
+                if let entry = replyChecks[key] {
+                    agent.replyCheckError = entry.error ? "完整回复核对失败" : nil
+                    if let reply = entry.reply {
+                        agent.replyNeeded = ReplyNeedDetector.needsReply(reply)
+                        if agent.replyNeeded { agent.reply = reply; agent.fullReply = true }
+                    }
+                }
+            }
+            for i in agent.children.indices { checkReply(&agent.children[i],host:host) }
+        }
+        for hi in next.hosts.indices where next.hosts[hi].reachable {
+            let hostName = next.hosts[hi].name
+            for wi in next.hosts[hi].workspaces.indices where next.hosts[hi].workspaces[wi].bot != nil {
+                for ai in next.hosts[hi].workspaces[wi].agents.indices {
+                    checkReply(&next.hosts[hi].workspaces[wi].agents[ai],host:hostName)
+                }
+            }
         }
         next.completedAt = Date(); return next
     }

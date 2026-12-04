@@ -8,7 +8,7 @@ enum HandleActivity: String {
         let live = snapshot.hosts.filter(\.reachable).flatMap(\.workspaces)
         // Include normal workspaces and nested agents, not only bot Home sessions.
         if live.contains(where: { $0.activity == .working || $0.allAgents.contains(where: { $0.activity == .working }) }) { return .running }
-        if live.contains(where: { $0.activity == .attention || $0.allAgents.contains(where: { $0.activity == .attention }) }) { return .waiting }
+        if live.contains(where: { $0.activity == .attention || $0.allAgents.contains(where: { $0.activity == .attention || $0.replyNeeded }) }) { return .waiting }
         if snapshot.completedAt == nil || snapshot.runtimeError != nil || snapshot.hosts.contains(where: { !$0.reachable }) { return .unknown }
         return .idle
     }

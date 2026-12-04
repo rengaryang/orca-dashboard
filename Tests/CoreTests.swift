@@ -177,6 +177,23 @@ import CoreGraphics
         check((payload["target"] as? [String:Any])?["sessionId"] as? String == "fixture","send binds exact session")
         check(payload["fence"] as? Int == 2 && payload["operationId"] as? String != nil,"operation identity and authority")
         check(!String(describing:payload).contains("terminal send"),"no guessed terminal inputs")
+        check(ReplyNeedDetector.needsReply(String(repeating:"已完成分析。",count:200) + "需要你点头才动，授权已经在 item 上等你选。"),"approval request at long reply tail detected")
+        check(ReplyNeedDetector.needsReply("要不要清掉？等你确认再动。"),"plain confirmation detected")
+        check(!ReplyNeedDetector.needsReply("两个版本均已完成，测试通过。"),"completed summary not waiting")
+        check(!ReplyNeedDetector.needsReply("无需补充。等你指令。"),"idle invitation not waiting")
+        check(!ReplyNeedDetector.needsReply("示例：\n```\n请你确认是否授权\n```\n以上为示例。"),"code examples do not raise hint")
+        check(ReplyNeedDetector.currentReply(["state":"done","entries":[["kind":"message","role":"assistant","text":"是否继续？"],["kind":"message","role":"user","text":"已确认"]]]) == nil,"user reply suppresses previous assistant question")
+        check(ReplyNeedDetector.currentReply(["state":"working","entries":[["kind":"message","role":"assistant","text":"是否继续？"]]]) == nil,"running round ignores old question")
+        var replySnapshot = eventSnapshot
+        replySnapshot.hosts[0].error = nil
+        replySnapshot.hosts[0].workspaces[0].agents[0].replyNeeded = true
+        replySnapshot.hosts[0].workspaces[0].agents[0].reply = "要不要继续？等你确认。"
+        check(replySnapshot.botActivity(activeBot) == .attention,"done bot remains visible when question awaits")
+        check(InteractionRules.targets(replySnapshot).first?.replyHint == true,"done session in pending list")
+        check(HandleActivity.from(replySnapshot) == .waiting,"done reply hint marks edge handle waiting")
+        let compatibleSession = InteractionSession(target:target,supported:true,epoch:"compat",fence:1,canSend:true,waitingKey:"hash",compatibility:"agent-send")
+        let compatiblePayload = InteractionBridge.payload(session:compatibleSession,text:"fixture reply")
+        check(compatiblePayload["requestId"] is String && compatiblePayload["compatibility"] as? String == "agent-send","compatible submit has stable receipt id")
         if CommandLine.arguments.count > 1 {
             let client = CLIClient(executable:CommandLine.arguments[1],timeout:1.5)
             do { _ = try client.call(["bot","create"]); check(false,"read-only allowlist") }

@@ -26,6 +26,13 @@ struct InteractionView: View {
                         Text(session.target.host).font(.system(size:9)).foregroundStyle(.secondary)
                     }
                     Text(session.target.workspace).font(.system(size:10)).foregroundStyle(.secondary)
+                    if session.target.replyHint {
+                        Text("可能待回复 · 根据最新回复识别，非正式权限选项").font(.system(size:10,weight:.medium)).foregroundStyle(.orange)
+                        Text(safeConversationText(session.target.replyPreview)).font(.system(size:11)).textSelection(.enabled)
+                    }
+                    if session.compatibility == "agent-send" {
+                        Text("兼容会话回复 · 不支持在此审批工具权限").font(.system(size:10)).foregroundStyle(.secondary)
+                    }
                     if let error = session.error {
                         Text(error).font(.system(size:11)).foregroundStyle(.orange)
                         Text("打开 Orca 对应 Bot / 工作区继续处理").font(.system(size:10)).foregroundStyle(.secondary)

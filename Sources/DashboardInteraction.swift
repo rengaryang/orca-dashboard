@@ -2,6 +2,8 @@ import Foundation
 
 struct InteractionTarget: Identifiable, Hashable {
     var host: String; var sessionId: String; var name: String; var workspace: String
+    var replyPreview = ""
+    var replyHint = false
     var id: String { host + ":" + sessionId }
     var wire: [String:Any] { ["host":host,"sessionId":sessionId] }
 }
@@ -29,7 +31,7 @@ struct InteractivePrompt: Identifiable, Decodable {
 }
 struct InteractionSession: Identifiable {
     var target: InteractionTarget; var supported = false; var epoch = ""; var fence = 0
-    var requests: [InteractivePrompt] = []; var canSend = false; var waitingKey = ""; var error: String?
+    var requests: [InteractivePrompt] = []; var canSend = false; var waitingKey = ""; var compatibility: String?; var error: String?
     var id: String { target.id }
     static func parse(_ r: [String:Any],target: InteractionTarget) throws -> InteractionSession {
         var value = InteractionSession(target:target)
@@ -37,6 +39,7 @@ struct InteractionSession: Identifiable {
         value.epoch = r["epoch"] as? String ?? ""; value.fence = r["fence"] as? Int ?? 0
         value.canSend = r["canSend"] as? Bool == true
         value.waitingKey = r["waitingKey"] as? String ?? ""
+        value.compatibility = r["compatibility"] as? String
         if !value.supported { value.error = "终端或未打开的会话，请在 Orca 中处理"; return value }
         guard !value.epoch.isEmpty,value.fence > 0, let rows = r["requests"] as? [[String:Any]] else { throw AdapterError(message:"会话操作信息不可用") }
         value.requests = try JSONDecoder().decode([InteractivePrompt].self,from:JSONSerialization.data(withJSONObject:rows))
@@ -68,8 +71,8 @@ enum InteractionRules {
         var result: [InteractionTarget] = []; var seen = Set<String>()
         for host in snapshot.hosts where host.reachable {
             for w in host.workspaces {
-                for agent in w.allAgents where agent.activity == .attention {
-                    let target = InteractionTarget(host:host.name,sessionId:agent.id,name:w.bot ?? agent.name,workspace:w.name)
+                for agent in w.allAgents where agent.activity == .attention || agent.replyNeeded {
+                    let target = InteractionTarget(host:host.name,sessionId:agent.id,name:w.bot ?? agent.name,workspace:w.name,replyPreview:agent.replyNeeded ? String(agent.reply.suffix(2200)) : "",replyHint:agent.replyNeeded)
                     if seen.insert(target.id).inserted { result.append(target) }
                 }
             }
@@ -85,7 +88,8 @@ final class InteractionBridge {
         guard let url = Bundle.main.resourceURL?.appendingPathComponent("orca-interaction.cjs"),FileManager.default.fileExists(atPath:url.path) else { throw AdapterError(message:"缺少交互桥") }
         let data = try JSONSerialization.data(withJSONObject:payload)
         guard data.count <= 1048576 else { throw AdapterError(message:"输入过长") }
-        let process = Process(); process.executableURL = URL(fileURLWithPath:"/Applications/Orca.app/Contents/MacOS/Orca")
+        let helper = "/Applications/Orca.app/Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents"
+        let process = Process(); process.executableURL = URL(fileURLWithPath:FileManager.default.isExecutableFile(atPath:helper) ? helper : "/Applications/Orca.app/Contents/MacOS/Orca")
         process.arguments = [url.path]
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("ORCA_") }; env["ELECTRON_RUN_AS_NODE"] = "1"; process.environment = env
         let input = Pipe(),output = Pipe(); process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
@@ -107,6 +111,7 @@ final class InteractionBridge {
     static func payload(session: InteractionSession,prompt: InteractivePrompt? = nil,optionId: String? = nil,answers: [QuestionAnswer]? = nil,text: String? = nil) -> [String:Any] {
         let operation = String(Int64(Date().timeIntervalSince1970*1000)) + "-" + UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
         var r: [String:Any] = ["target":session.target.wire,"operationId":operation,"epoch":session.epoch,"fence":session.fence,"waitingKey":session.waitingKey]
+        if let compatibility = session.compatibility { r["compatibility"] = compatibility; r["requestId"] = UUID().uuidString.lowercased() }
         if let prompt {
             r["action"] = "respond"; r["itemId"] = prompt.itemId; r["revision"] = prompt.revision; r["kind"] = prompt.body.kind
             if let optionId { r["optionId"] = optionId }; if let answers { r["answers"] = answers.map(\.wire) }

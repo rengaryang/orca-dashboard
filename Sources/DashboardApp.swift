@@ -61,6 +61,7 @@ final class DashboardModel: ObservableObject {
         var targets = InteractionRules.targets(snapshot)
         if let target = explicitlyOpenedTarget,snapshot.host(target.host)?.reachable == true,!targets.contains(where: { $0.id == target.id }) { targets.append(target) }
         let targetIDs = Set(targets.map(\.id))
+        if let activeInteractionID,!targetIDs.contains(activeInteractionID) { closeInteractionEditor() }
         interactions.removeAll { !targetIDs.contains($0.id) }
         guard !targets.isEmpty else { return }
         interactionLoading = true
@@ -190,18 +191,18 @@ final class DashboardModel: ObservableObject {
     }
     func apply(_ result: DashboardSnapshot,finished: [CompletionNotice]) {
         snapshot = result; refreshing = false
-        let attention = Set(InteractionRules.targets(result).map(\.id))
+        let attention = Set(InteractionRules.targets(result).map { $0.id + ($0.replyHint ? ":"+$0.replyPreview : "") })
         let appeared = attention.subtracting(knownAttention); knownAttention = attention
         if !appeared.isEmpty && !editingInteraction {
             expanded = true; tab = 4; onWindowChange?(); onAttention?()
         }
-        if tab == 4 && expanded { refreshInteractions() }
+        if !InteractionRules.targets(result).isEmpty || !interactions.isEmpty { refreshInteractions() }
         if !finished.isEmpty {
             notices.insert(contentsOf:finished,at:0); notices = Array(notices.prefix(20))
             selectedResults.formIntersection(Set(notices.map(\.id)))
             cleanupExpired()
-            if !editingInteraction { expanded = true; tab = 2 }
-            onWindowChange?(); if !editingInteraction { onCompletion?() }
+            if !editingInteraction && InteractionRules.targets(result).isEmpty { expanded = true; tab = 2 }
+            onWindowChange?(); if !editingInteraction && InteractionRules.targets(result).isEmpty { onCompletion?() }
         } else { onWindowChange?() }
         if tab == 3 && expanded { refreshStats() }
     }
@@ -212,7 +213,7 @@ final class DashboardModel: ObservableObject {
     }
     var visibleBots: [BotRow] { showAll ? snapshot.bots : ongoingBots }
     var workspaces: [WorkspaceRow] {
-        let rows = showAll ? snapshot.workspaces : snapshot.workspaces.filter { $0.activity == .working || $0.activity == .attention }
+        let rows = showAll ? snapshot.workspaces : snapshot.workspaces.filter { $0.activity == .working || $0.activity == .attention || $0.allAgents.contains(where: { $0.replyNeeded }) }
         return rows.sorted { $0.activity.rank < $1.activity.rank }
     }
     var width: CGFloat { expanded && (tab == 3 || tab == 4) ? 440 : 320 }
@@ -303,7 +304,7 @@ struct BotCard: View {
                 HStack(spacing:6) {
                     Circle().fill(stateColor(snapshot.botActivity(bot))).frame(width:5,height:5)
                     Text(bot.name).font(.system(size:12,weight:.semibold)).foregroundStyle(.white)
-                    Spacer(); Text(snapshot.botActivity(bot).title).font(.system(size:10)).foregroundStyle(stateColor(snapshot.botActivity(bot)))
+                    Spacer(); Text(snapshot.botWorkspaces(bot).flatMap(\.allAgents).contains(where: { $0.replyNeeded }) ? "可能待回复" : snapshot.botActivity(bot).title).font(.system(size:10)).foregroundStyle(stateColor(snapshot.botActivity(bot)))
                     Image(systemName:detailed ? "chevron.up" : "chevron.down").font(.system(size:8)).foregroundStyle(muted)
                 }
             }.buttonStyle(.plain).accessibilityLabel("Bot \(bot.name) 最近对话")
@@ -333,7 +334,7 @@ struct WorkspaceCard: View {
                 HStack { Text(workspace.name).font(.system(size:12,weight:.semibold)).lineLimit(1); Spacer(); Text(stale ? "快照" : workspace.activity.title).font(.system(size:10)).foregroundStyle(stale ? .orange : stateColor(workspace.activity)) }
             }.buttonStyle(.plain).accessibilityLabel("工作区 \(workspace.name) 最近对话")
             ConversationView(conversation:conversation,detailed:detailed)
-            if !stale,workspace.activity == .attention,let respond {
+            if !stale,(workspace.activity == .attention || workspace.allAgents.contains(where: { $0.replyNeeded })),let respond {
                 Button("确认 / 回复") { respond() }.buttonStyle(.plain).font(.system(size:11)).foregroundStyle(.orange)
             }
             Text(workspace.host + " · " + ago(conversation?.updatedAt)).font(.system(size:9)).foregroundStyle(muted)
@@ -449,7 +450,7 @@ struct DashboardView: View {
         HStack(spacing:7) {
             Image(systemName:"circle.hexagongrid.fill").font(.system(size:17)).foregroundStyle(accent)
             VStack(alignment:.leading,spacing:3) {
-                Text("ORCA 1.7.1").font(.system(size:11,weight:.bold,design:.rounded)).tracking(1.7)
+                Text("ORCA 1.7.2").font(.system(size:11,weight:.bold,design:.rounded)).tracking(1.7)
                 Text(summary).font(.system(size:9)).foregroundStyle(muted).lineLimit(1)
             }.frame(maxWidth:.infinity,alignment:.leading).overlay(DragHandle())
             Menu {
@@ -475,6 +476,8 @@ struct DashboardView: View {
         if model.snapshot.completedAt == nil { return "正在连接…" }
         let offline = model.snapshot.hosts.filter { !$0.reachable }.count
         if offline > 0 { return "\(model.ongoingBots.count) 个进行中 · \(offline) 个环境离线" }
+        let awaiting = InteractionRules.targets(model.snapshot).count
+        if awaiting > 0 { return "\(awaiting) 个会话待确认 / 可能待回复" }
         if !model.notices.isEmpty { return "\(model.ongoingBots.count) 个进行中 · \(model.notices.count) 个新结果" }
         return model.ongoingBots.isEmpty ? "暂无进行中的 Bot" : "\(model.ongoingBots.count) 个 Bot 进行中"
     }
@@ -830,7 +833,7 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         }
         if CommandLine.arguments.contains("--check") {
             let snapshot = SnapshotLoader().load(previous:DashboardSnapshot(),forceDiscovery:true)
-            let result: [String:Any] = ["runtimeReady":snapshot.runtime?.reachable ?? false,"bots":snapshot.bots.count,"recentConversations":snapshot.bots.filter { snapshot.conversation(for:$0) != nil }.count,"conversationErrors":snapshot.bots.compactMap(\.conversationError),"ongoingBots":snapshot.bots.filter { let a = snapshot.botActivity($0); return a == .working || a == .attention }.count,"hosts":snapshot.hosts.map { ["name":$0.name,"reachable":$0.reachable,"workspaces":$0.workspaces.count] as [String:Any] }]
+            let result: [String:Any] = ["runtimeReady":snapshot.runtime?.reachable ?? false,"bots":snapshot.bots.count,"replyHintSessions":InteractionRules.targets(snapshot).filter(\.replyHint).count,"replyCheckErrors":snapshot.workspaces.flatMap(\.allAgents).filter { $0.replyCheckError != nil }.count,"recentConversations":snapshot.bots.filter { snapshot.conversation(for:$0) != nil }.count,"conversationErrors":snapshot.bots.compactMap(\.conversationError),"ongoingBots":snapshot.bots.filter { let a = snapshot.botActivity($0); return a == .working || a == .attention }.count,"hosts":snapshot.hosts.map { ["name":$0.name,"reachable":$0.reachable,"workspaces":$0.workspaces.count] as [String:Any] }]
             if let d = try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]),let s = String(data:d,encoding:.utf8) { print(s) }
             exit(snapshot.runtime?.reachable == true ? 0 : 1)
         }
