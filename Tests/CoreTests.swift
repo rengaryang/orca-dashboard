@@ -130,6 +130,30 @@ import CoreGraphics
         }
         let tiny = CGRect(x:0,y:0,width:30,height:30)
         check(tiny.contains(EdgeDockState.handleFrame(anchor:tiny,screen:tiny,edge:.top,size:.large)),"large size constrained on small screen")
+        let option = PromptOption(id:"a",label:"A")
+        var question = PromptQuestion(id:"q1",question:"Choose",multiSelect:false,options:[option,PromptOption(id:"b",label:"B")])
+        check(InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:["a"])]),"single answer")
+        check(!InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:["a","b"])]),"single cannot select two")
+        question.multiSelect = true
+        check(InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:["a","b"])]),"multi selection")
+        check(!InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:["unknown"])]),"invented option rejected")
+        check(!InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:["a","a"])]),"duplicate choice rejected")
+        check(!InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"wrong",optionIds:["a"])]),"question identity preserved")
+        check(!InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:[],other:"typed")]),"free text not invented")
+        question.freeTextQuestionId = "q1"
+        check(InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:[],other:"typed")]),"offered free text")
+        check(!InteractionRules.valid([question],answers:[QuestionAnswer(questionId:"q1",optionIds:[],other:String(repeating:"字",count:22000))]),"UTF8 answer bound")
+        var targetSnapshot = eventSnapshot
+        targetSnapshot.hosts[0].workspaces[0].agents[0].activity = .attention
+        check(InteractionRules.targets(targetSnapshot).count == 1,"waiting target derived from exact agent")
+        targetSnapshot.hosts[0].error = "offline"
+        check(InteractionRules.targets(targetSnapshot).isEmpty,"offline target never writable")
+        let target = InteractionTarget(host:"local",sessionId:"fixture",name:"fixture",workspace:"fixture")
+        let session = InteractionSession(target:target,supported:true,epoch:"epoch",fence:2,canSend:true)
+        let payload = InteractionBridge.payload(session:session,text:"typed reply")
+        check((payload["target"] as? [String:Any])?["sessionId"] as? String == "fixture","send binds exact session")
+        check(payload["fence"] as? Int == 2 && payload["operationId"] as? String != nil,"operation identity and authority")
+        check(!String(describing:payload).contains("terminal send"),"no guessed terminal inputs")
         if CommandLine.arguments.count > 1 {
             let client = CLIClient(executable:CommandLine.arguments[1],timeout:1.5)
             do { _ = try client.call(["bot","create"]); check(false,"read-only allowlist") }

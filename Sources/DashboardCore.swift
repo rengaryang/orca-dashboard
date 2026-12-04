@@ -1,6 +1,6 @@
 import Foundation
 
-// The adapter only executes these four read-only Orca commands. No private database access.
+// Automatic collection uses a narrow read-only CLI allowlist. User replies use a separate interaction bridge.
 enum Activity: String, Codable {
     case working, attention, error, done, idle, unknown
     static func from(_ raw: String?) -> Activity {

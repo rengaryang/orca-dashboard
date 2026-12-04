@@ -32,6 +32,89 @@ final class DashboardModel: ObservableObject {
     @Published var analytics = AnalyticsSnapshot()
     @Published var statsLoading = false
     @Published var statsRange = "7d"
+    @Published var interactions: [InteractionSession] = []
+    @Published var interactionLoading = false
+    @Published var activeInteractionID: String?
+    @Published var interactionSending = Set<String>()
+    @Published var interactionMessages: [String:String] = [:]
+    @Published var pendingInteractions: [String:PendingInteraction] = [:]
+    private let interactionBridge = InteractionBridge()
+    private let interactionQueue = DispatchQueue(label:"orca.dashboard.interaction",qos:.utility)
+    var onAttention: (() -> Void)?
+    var onInteractionEditing: ((Bool) -> Void)?
+    private var knownAttention = Set<String>()
+    private var explicitlyOpenedTarget: InteractionTarget?
+    var editingInteraction: Bool { activeInteractionID != nil }
+    func openInteraction(_ id: String? = nil) {
+        expanded = true; tab = 4; activeInteractionID = id
+        onInteractionEditing?(editingInteraction); onWindowChange?()
+        refreshInteractions()
+    }
+    func openConversation(_ target:InteractionTarget) {
+        explicitlyOpenedTarget = target; openInteraction(target.id)
+    }
+    func closeInteractionEditor() {
+        activeInteractionID = nil; onInteractionEditing?(false)
+    }
+    func refreshInteractions() {
+        guard !interactionLoading else { return }
+        var targets = InteractionRules.targets(snapshot)
+        if let target = explicitlyOpenedTarget,snapshot.host(target.host)?.reachable == true,!targets.contains(where: { $0.id == target.id }) { targets.append(target) }
+        let targetIDs = Set(targets.map(\.id))
+        interactions.removeAll { !targetIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        interactionLoading = true
+        interactionQueue.async { [weak self] in
+            guard let self else { return }
+            let sessions = targets.map { target -> InteractionSession in
+                do { return try self.interactionBridge.read(target) }
+                catch { return InteractionSession(target:target,error:"无法读取可操作请求，请在 Orca 中处理") }
+            }
+            DispatchQueue.main.async {
+                var liveIDs = Set(InteractionRules.targets(self.snapshot).map(\.id))
+                if let target = self.explicitlyOpenedTarget,self.snapshot.host(target.host)?.reachable == true { liveIDs.insert(target.id) }
+                self.interactions = sessions.filter { liveIDs.contains($0.id) }; self.interactionLoading = false
+            }
+        }
+    }
+    func submitInteraction(session: InteractionSession,prompt: InteractivePrompt? = nil,optionId: String? = nil,answers: [QuestionAnswer]? = nil,text: String? = nil) {
+        let key = prompt.map { session.id + ":" + $0.id } ?? session.id + ":message:" + session.waitingKey
+        guard !interactionLoading, !interactionSending.contains(key),pendingInteractions[key] == nil,
+              snapshot.host(session.target.host)?.reachable == true,session.supported else { return }
+        if let prompt {
+            guard session.requests.contains(where: { $0.id == prompt.id }),prompt.body.personOnly != true else { return }
+            if prompt.body.kind == "approval" { guard prompt.body.options.contains(where: { $0.id == optionId }) else { return } }
+            else { guard let answers,InteractionRules.valid(prompt.body.formQuestions,answers:answers) else { return } }
+        } else { guard session.canSend,let text,!text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,text.utf8.count <= 65536 else { return } }
+        let payload = InteractionBridge.payload(session:session,prompt:prompt,optionId:optionId,answers:answers,text:text)
+        pendingInteractions[key] = PendingInteraction(payload:payload)
+        performInteraction(key:key,payload:payload)
+    }
+    func retryInteraction(_ key: String) {
+        guard let pending = pendingInteractions[key],!pending.accepted,!interactionSending.contains(key) else { return }
+        var payload = pending.payload; payload["retry"] = true
+        performInteraction(key:key,payload:payload)
+    }
+    private func performInteraction(key: String,payload: [String:Any]) {
+        interactionSending.insert(key); interactionMessages[key] = "正在提交…"
+        interactionQueue.async { [weak self] in
+            guard let self else { return }
+            var accepted = false; var message = "回执不确定。请核对原提交，或在 Orca 中处理；不要新建重复提交。"
+            do {
+                let result = try self.interactionBridge.call(payload)
+                accepted = result["accepted"] as? Bool == true
+                if accepted { message = result["status"] as? String == "queued" ? "已由 Orca 接收并排队，不代表已完成" : "Orca 已确认接收" }
+            } catch { /* Preserve payload and operation id for explicit receipt replay. */ }
+            DispatchQueue.main.async {
+                self.interactionSending.remove(key); self.interactionMessages[key] = message
+                if accepted {
+                    self.pendingInteractions[key]?.accepted = true
+                    self.closeInteractionEditor(); self.refresh(force:true)
+                }
+                self.refreshInteractions()
+            }
+        }
+    }
     private let statsLoader = AnalyticsLoader()
     private let statsQueue = DispatchQueue(label:"orca.dashboard.stats",qos:.utility)
     func refreshStats(force: Bool = false) {
@@ -107,12 +190,18 @@ final class DashboardModel: ObservableObject {
     }
     func apply(_ result: DashboardSnapshot,finished: [CompletionNotice]) {
         snapshot = result; refreshing = false
+        let attention = Set(InteractionRules.targets(result).map(\.id))
+        let appeared = attention.subtracting(knownAttention); knownAttention = attention
+        if !appeared.isEmpty && !editingInteraction {
+            expanded = true; tab = 4; onWindowChange?(); onAttention?()
+        }
+        if tab == 4 && expanded { refreshInteractions() }
         if !finished.isEmpty {
             notices.insert(contentsOf:finished,at:0); notices = Array(notices.prefix(20))
             selectedResults.formIntersection(Set(notices.map(\.id)))
             cleanupExpired()
-            expanded = true; tab = 2
-            onWindowChange?(); onCompletion?()
+            if !editingInteraction { expanded = true; tab = 2 }
+            onWindowChange?(); if !editingInteraction { onCompletion?() }
         } else { onWindowChange?() }
         if tab == 3 && expanded { refreshStats() }
     }
@@ -126,13 +215,13 @@ final class DashboardModel: ObservableObject {
         let rows = showAll ? snapshot.workspaces : snapshot.workspaces.filter { $0.activity == .working || $0.activity == .attention }
         return rows.sorted { $0.activity.rank < $1.activity.rank }
     }
-    var width: CGFloat { expanded && tab == 3 ? 440 : 320 }
+    var width: CGFloat { expanded && (tab == 3 || tab == 4) ? 440 : 320 }
     var height: CGFloat {
-        if expanded { return tab == 3 ? 600 : 440 }
+        if expanded { return tab == 3 || tab == 4 ? 600 : 440 }
         return ongoingBots.isEmpty ? 56 : CGFloat(min(340,56 + ongoingBots.count * 108))
     }
     func openAll() { showAll = true; expanded = true; tab = 0; onWindowChange?() }
-    func collapse() { expanded = false; showAll = false; cancelSelection(); onWindowChange?() }
+    func collapse() { closeInteractionEditor(); expanded = false; showAll = false; cancelSelection(); onWindowChange?() }
     func cancelSelection() { selecting = false; selectedResults.removeAll() }
     func toggleSelection(_ id: String) {
         guard notices.contains(where: { $0.id == id }) else { return }
@@ -180,7 +269,7 @@ struct SmallButton: View {
     let icon: String; let label: String; let action: () -> Void
     var body: some View { Button(action:action) { Image(systemName:icon).font(.system(size:11)).foregroundStyle(muted).frame(width:23,height:26) }.buttonStyle(.plain).help(label).accessibilityLabel(label) }
 }
-private func safeConversationText(_ text: String) -> String {
+func safeConversationText(_ text: String) -> String {
     let keyPattern = #"(?i)(?:sk-[a-z0-9_-]{8,}|(?:api[_ -]?key|token|secret|password)\s*[:=]\s*[^\s，。；]+)"#
     guard let regex = try? NSRegularExpression(pattern:keyPattern) else { return text }
     return regex.stringByReplacingMatches(in:text,range:NSRange(text.startIndex...,in:text),withTemplate:"[已隐藏敏感凭据]")
@@ -205,6 +294,8 @@ struct ConversationView: View {
 }
 struct BotCard: View {
     let bot: BotRow; let snapshot: DashboardSnapshot
+    var respond: (() -> Void)? = nil
+    var replyToConversation: (() -> Void)? = nil
     @State private var detailed = false
     var body: some View {
         VStack(alignment:.leading,spacing:7) {
@@ -217,7 +308,13 @@ struct BotCard: View {
                 }
             }.buttonStyle(.plain).accessibilityLabel("Bot \(bot.name) 最近对话")
             ConversationView(conversation:snapshot.conversation(for:bot),detailed:detailed)
+            if snapshot.botActivity(bot) == .attention,let respond {
+                Button("确认 / 回复") { respond() }.buttonStyle(.plain).font(.system(size:11,weight:.semibold)).foregroundStyle(.orange)
+            }
             if detailed {
+                if let replyToConversation,snapshot.host(bot.host)?.reachable == true,snapshot.conversation(for:bot) != nil {
+                    Button("回复此会话") { replyToConversation() }.buttonStyle(.plain).font(.system(size:11)).foregroundStyle(accent)
+                }
                 Text(bot.host + " · " + ago(snapshot.conversation(for:bot)?.updatedAt)).font(.system(size:9)).foregroundStyle(muted)
                 if let error = bot.conversationError { Text("对话同步失败：" + error).font(.system(size:9)).foregroundStyle(.orange) }
                 if snapshot.host(bot.host)?.reachable != true { Text("离线快照 · 非实时状态").font(.system(size:9)).foregroundStyle(.orange) }
@@ -227,6 +324,7 @@ struct BotCard: View {
 }
 struct WorkspaceCard: View {
     let workspace: WorkspaceRow; let stale: Bool
+    var respond: (() -> Void)? = nil
     @State private var detailed = false
     var conversation: ConversationSummary? { workspace.latestAgent.map { ConversationSummary(sessionId:$0.id,title:$0.name,asked:$0.task,said:$0.reply,updatedAt:$0.updatedAt,fullReply:$0.fullReply) } }
     var body: some View {
@@ -235,12 +333,16 @@ struct WorkspaceCard: View {
                 HStack { Text(workspace.name).font(.system(size:12,weight:.semibold)).lineLimit(1); Spacer(); Text(stale ? "快照" : workspace.activity.title).font(.system(size:10)).foregroundStyle(stale ? .orange : stateColor(workspace.activity)) }
             }.buttonStyle(.plain).accessibilityLabel("工作区 \(workspace.name) 最近对话")
             ConversationView(conversation:conversation,detailed:detailed)
+            if !stale,workspace.activity == .attention,let respond {
+                Button("确认 / 回复") { respond() }.buttonStyle(.plain).font(.system(size:11)).foregroundStyle(.orange)
+            }
             Text(workspace.host + " · " + ago(conversation?.updatedAt)).font(.system(size:9)).foregroundStyle(muted)
         }.padding(10).background(Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:9))
     }
 }
 struct CompletionCard: View {
     let notice: CompletionNotice; let dismiss: () -> Void
+    var reply: (() -> Void)? = nil
     var selecting = false
     var selected = false
     var toggle: () -> Void = {}
@@ -257,6 +359,7 @@ struct CompletionCard: View {
             }
             Text((notice.failed ? "执行结束 · 有异常" : "执行完成") + " · " + notice.workspace).font(.system(size:10)).foregroundStyle(muted)
             ConversationView(conversation:notice.conversation,detailed:true,completed:true)
+            if let reply { Button("回复此会话") { reply() }.buttonStyle(.plain).font(.system(size:11)).foregroundStyle(accent) }
             if let error = notice.readError { Text("完整回复读取失败，当前为摘要：" + error).font(.system(size:9)).foregroundStyle(.orange) }
             Text(notice.host + " · " + ago(notice.receivedAt)).font(.system(size:9)).foregroundStyle(muted)
         }.padding(11).background(accent.opacity(0.055),in:RoundedRectangle(cornerRadius:9))
@@ -271,7 +374,7 @@ struct DashboardView: View {
             header
             if model.expanded {
                 HStack(spacing:12) {
-                    tab("Bots",0); tab("工作区",1); tab("结果 \(model.notices.count)",2); tab("统计",3)
+                    tab("Bots",0); tab("工作区",1); tab("结果 \(model.notices.count)",2); tab("统计",3); tab("待处理",4)
                     Spacer()
                     if model.tab < 2 { Button(model.showAll ? "全部" : "进行中") { model.showAll.toggle() }.buttonStyle(.plain).font(.system(size:10)).foregroundStyle(accent).accessibilityLabel("切换全部或进行中") }
                 }.padding(.horizontal,12).padding(.bottom,8)
@@ -279,19 +382,25 @@ struct DashboardView: View {
                 if model.tab == 2 { resultToolbar }
                 ScrollView {
                     LazyVStack(alignment:.leading,spacing:7) {
-                        if model.tab == 3 { StatsView(model:model) }
+                        if model.tab == 4 { InteractionView(model:model) }
+                        else if model.tab == 3 { StatsView(model:model) }
                         else if model.tab == 2 {
                             if model.notices.isEmpty { empty("暂无新的完成结果") }
                             ForEach(model.notices) { notice in
-                                CompletionCard(notice:notice,dismiss:{ model.dismiss(notice.id) },selecting:model.selecting,
+                                CompletionCard(notice:notice,dismiss:{ model.dismiss(notice.id) },reply:{ model.openConversation(InteractionTarget(host:notice.host,sessionId:notice.conversation.sessionId,name:notice.botName,workspace:notice.workspace)) },selecting:model.selecting,
                                     selected:model.selectedResults.contains(notice.id),toggle:{ model.toggleSelection(notice.id) })
                             }
                         } else if model.tab == 0 {
                             if model.visibleBots.isEmpty { empty("暂无进行中的 Bot") }
-                            ForEach(model.visibleBots) { bot in BotCard(bot:bot,snapshot:model.snapshot) }
+                            ForEach(model.visibleBots) { bot in BotCard(bot:bot,snapshot:model.snapshot,respond:{
+                                let target = InteractionRules.targets(model.snapshot).first { $0.host == bot.host && $0.name == bot.name }
+                                model.openInteraction(target?.id)
+                            },replyToConversation:{
+                                if let c = model.snapshot.conversation(for:bot) { model.openConversation(InteractionTarget(host:bot.host,sessionId:c.sessionId,name:bot.name,workspace:c.title)) }
+                            }) }
                         } else {
                             if model.workspaces.isEmpty { empty("暂无进行中的工作区") }
-                            ForEach(model.workspaces) { w in WorkspaceCard(workspace:w,stale:model.snapshot.host(w.host)?.reachable != true) }
+                            ForEach(model.workspaces) { w in WorkspaceCard(workspace:w,stale:model.snapshot.host(w.host)?.reachable != true,respond:{ model.openInteraction() }) }
                         }
                         if let e = model.snapshot.runtimeError { Text("Runtime 未连接 · " + e).font(.system(size:10)).foregroundStyle(.orange) }
                         ForEach(model.snapshot.hosts.filter { !$0.reachable }) { h in Text(h.name + " 离线 · 保留快照").font(.system(size:9)).foregroundStyle(.orange) }
@@ -299,7 +408,7 @@ struct DashboardView: View {
                 }
                 footer
             } else if !model.ongoingBots.isEmpty {
-                ScrollView { LazyVStack(spacing:6) { ForEach(model.ongoingBots) { b in BotCard(bot:b,snapshot:model.snapshot) } }.padding(.horizontal,9).padding(.bottom,8) }
+                ScrollView { LazyVStack(spacing:6) { ForEach(model.ongoingBots) { b in BotCard(bot:b,snapshot:model.snapshot,respond:{ model.openInteraction() }) } }.padding(.horizontal,9).padding(.bottom,8) }
             }
         }.background(Color(red:0.055,green:0.066,blue:0.085).opacity(0.97))
             .clipShape(RoundedRectangle(cornerRadius:13))
@@ -340,7 +449,7 @@ struct DashboardView: View {
         HStack(spacing:7) {
             Image(systemName:"circle.hexagongrid.fill").font(.system(size:17)).foregroundStyle(accent)
             VStack(alignment:.leading,spacing:3) {
-                Text("ORCA 1.6").font(.system(size:11,weight:.bold,design:.rounded)).tracking(1.7)
+                Text("ORCA 1.7").font(.system(size:11,weight:.bold,design:.rounded)).tracking(1.7)
                 Text(summary).font(.system(size:9)).foregroundStyle(muted).lineLimit(1)
             }.frame(maxWidth:.infinity,alignment:.leading).overlay(DragHandle())
             Menu {
@@ -369,10 +478,10 @@ struct DashboardView: View {
         if !model.notices.isEmpty { return "\(model.ongoingBots.count) 个进行中 · \(model.notices.count) 个新结果" }
         return model.ongoingBots.isEmpty ? "暂无进行中的 Bot" : "\(model.ongoingBots.count) 个 Bot 进行中"
     }
-    private func tab(_ title:String,_ i:Int) -> some View { Button(title) { model.tab = i; if i != 2 { model.cancelSelection() }; model.onWindowChange?(); if i == 3 { model.refreshStats() } }.buttonStyle(.plain).font(.system(size:11,weight:model.tab == i ? .semibold : .regular)).foregroundStyle(model.tab == i ? accent : muted) }
+    private func tab(_ title:String,_ i:Int) -> some View { Button(title) { if i != 4 { model.closeInteractionEditor() }; model.tab = i; if i != 2 { model.cancelSelection() }; model.onWindowChange?(); if i == 3 { model.refreshStats() }; if i == 4 { model.refreshInteractions() } }.buttonStyle(.plain).font(.system(size:11,weight:model.tab == i ? .semibold : .regular)).foregroundStyle(model.tab == i ? accent : muted) }
     private func empty(_ text:String) -> some View { Text(text).font(.system(size:11)).foregroundStyle(muted).frame(maxWidth:.infinity).padding(.vertical,18) }
     private var footer: some View {
-        HStack { Text(model.refreshing ? "同步中…" : "同步 " + ago(model.snapshot.completedAt)).font(.system(size:9)).foregroundStyle(muted); Spacer(); Text("只读").font(.system(size:9)).foregroundStyle(muted); SmallButton(icon:"arrow.clockwise",label:"立即刷新") { model.refresh(force:true) } }.padding(.horizontal,11).frame(height:30)
+        HStack { Text(model.refreshing ? "同步中…" : "同步 " + ago(model.snapshot.completedAt)).font(.system(size:9)).foregroundStyle(muted); Spacer(); Text("手动交互").font(.system(size:9)).foregroundStyle(muted); SmallButton(icon:"arrow.clockwise",label:"立即刷新") { model.refresh(force:true) } }.padding(.horizontal,11).frame(height:30)
     }
 }
 final class FloatingPanel: NSPanel {
@@ -476,6 +585,15 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         panel.setFrameOrigin(origin)
         model.onWindowChange = { [weak self] in self?.updateWindow() }
         model.onCompletion = { [weak self] in self?.revealWindow(completion:true) }
+        model.onAttention = { [weak self] in self?.revealWindow(completion:true) }
+        model.onInteractionEditing = { [weak self] editing in
+            guard let self else { return }
+            self.popupTimer?.invalidate(); self.popupTimer = nil
+            if editing { self.edgeState.hideAt = nil }
+            else if self.panel.isVisible && self.edgeState.edge != nil {
+                self.edgeState.hideAt = Date().addingTimeInterval(10); self.schedulePopupHide()
+            }
+        }
         handlePanel = FloatingPanel(contentRect:NSRect(x:0,y:0,width:12,height:56),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         handlePanel.title = "Orca 边缘把手"; handlePanel.isOpaque = false; handlePanel.backgroundColor = .clear
         handlePanel.hidesOnDeactivate = false; handlePanel.isReleasedWhenClosed = false
@@ -559,9 +677,11 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         schedulePopupHide()
     }
     private func schedulePopupHide() {
+        if model.editingInteraction || !model.interactionSending.isEmpty { edgeState.hideAt = nil; return }
         guard let deadline = edgeState.hideAt else { return }
         popupTimer = Timer.scheduledTimer(withTimeInterval:max(0.01,deadline.timeIntervalSinceNow),repeats:false) { [weak self] _ in
             guard let self else { return }
+            if self.model.editingInteraction || !self.model.interactionSending.isEmpty { self.edgeState.hideAt = nil; return }
             if self.edgeState.tick(now:Date()) { self.hideWindow(showHandle:true) }
         }
         if let popupTimer { RunLoop.main.add(popupTimer,forMode:.common) }
@@ -659,6 +779,20 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
             precondition(model.cleanupExpired(now:now.addingTimeInterval(1740)) == 1,"boundary expiry and paused refresh cleanup")
             precondition(model.selectedResults.isEmpty && !model.expanded)
             model.setRetention(.disabled); model.shutdown()
+            let testSession = InteractionSession(target:InteractionTarget(host:"local",sessionId:"fixture",name:"fixture",workspace:"fixture"),supported:true,epoch:"fixture-epoch",fence:2,canSend:true,waitingKey:"turn")
+            model.interactionLoading = true // No real Orca reads in the isolated model test.
+            model.openConversation(testSession.target)
+            precondition(model.tab == 4 && model.width == 440 && model.height == 600 && model.editingInteraction)
+            model.apply(snapshot,finished:[notice])
+            precondition(model.tab == 4 && model.editingInteraction,"completion must not replace an active input form")
+            model.closeInteractionEditor(); precondition(!model.editingInteraction)
+            let posted = InteractionBridge.payload(session:testSession,text:"fixture text")
+            let postKey = "local:fixture:message:turn"
+            model.pendingInteractions[postKey] = PendingInteraction(payload:posted,accepted:true)
+            model.apply(snapshot,finished:[])
+            precondition(model.pendingInteractions[postKey]?.accepted == true,"accepted reply remains fenced against double-click")
+            model.collapse(); precondition(model.height == 56)
+            print("PASS: interaction editor protects drafts; active form survives completion; accepted reply remains fenced")
             print("PASS: compact/default completion; selected/all cleanup; new-result selection isolation; disabled/expiry boundary; pause-independent cleanup; persisted retention; automatic collapse")
             exit(0)
         }

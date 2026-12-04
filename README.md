@@ -2,7 +2,7 @@
 
 适用于 [Orca](https://github.com/stablyai/orca) 的 macOS 原生桌面悬浮仪表盘。默认只显示进行中的 Bot，完成时自动展示结果；支持贴边隐藏、动态把手、结果清理和可视化统计。
 
-**当前版本：1.6.0。** 这是独立 SwiftUI / AppKit 应用，不是 Orca 官方产品，也不是已经发布的 Orca 插件。
+**当前版本：1.7.0。** 这是独立 SwiftUI / AppKit 应用，不是 Orca 官方产品，也不是已经发布的 Orca 插件。
 
 ## 功能
 
@@ -15,6 +15,20 @@
 - **统计仪表**：额度环形仪表、Bot 实时状态、工作项分类条；有效数据可用时展示 Token 总量、趋势及模型分布。
 - **真实数据优先**：未采集、不支持、不可读取的数据完全隐藏，不显示占位卡或虚假的零值。
 - **隐私保护**：不展示 SOUL 职责描述；显示最近对话时对疑似凭据进行打码。
+
+## 直接确认与输入（1.7）
+
+- 展开后进入“待处理”，或点击 Bot / 工作区的“确认 / 回复”；新出现的等待请求会自动弹出，不抢焦点。
+- 原生 Chat 的权限确认显示 Orca 实际提供的选项、操作详情和相关范围，先选择、再点“提交选择”，不会自动批准。
+- 问题表单支持原有单选、多选和允许的自由文本；不会推测或新增选项。
+- Bot 用普通回复询问下一步时，可从结果卡片点击“回复此会话”，或在“所有 Bot”中展开对应卡片回复。消息绑定所选原始会话，不会发到 Bot 的其他会话。
+- 输入/选择期间暂停 10 秒自动隐藏；提交成功或结束编辑后恢复。新完成结果不会覆盖正在编辑的表单。
+- 提交前重新核验会话、运行期、请求版本和选项；离线、过期、已被其他客户端处理的请求不能继续答复。
+- 同一操作保留唯一标识；回执不确定时不能新建重复提交，可显式核对原提交。输入与回执只保留在进程内存，退出后请到 Orca 核对未确认操作。
+- 终端/TUI、明确要求在 Orca 中由本人处理的权限请求，以及无法取得完整请求信息的情况，仅提供 Orca 处理入口，不发送猜测按键，也不使用聊天文字绕过权限请求。
+- 当前仅支持原生 Chat；远端桥存在安装包兼容性差异，失败时需在 Orca 中处理。真实权限执行链路仍需用户后续实际请求验收；测试没有批准真实操作。
+
+**安全边界变化**：1.7 不再是完全只读应用。自动刷新仍只读，只有用户点击提交才会调用 `agentSession.send`、`agentSession.respondToApproval` 或 `agentSession.respondToQuestion`。不会自动启动任务、切换权限模式或自动确认。
 
 ## 要求
 
@@ -30,7 +44,7 @@
 ```sh
 chmod +x build.sh Tests/fake-orca.py
 ./build.sh
-open "build/release-1.6/Orca Dashboard.app"
+open "build/release-1.7/Orca Dashboard.app"
 ```
 
 构建脚本编译应用、执行核心与行为测试，并使用本机 ad-hoc 签名。应用未经 Apple 公证，也不会自动安装到 Applications 或添加登录项。
@@ -70,9 +84,9 @@ open "build/release-1.6/Orca Dashboard.app"
 ## 诊断
 
 ```sh
-"build/release-1.6/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --check
-"build/release-1.6/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --check-stats
-"build/release-1.6/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --test-behavior
+"build/release-1.7/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --check
+"build/release-1.7/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --check-stats
+"build/release-1.7/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --test-behavior
 ```
 
 诊断入口打印数据覆盖，不输出凭据或完整聊天正文。`--test-behavior` 使用隔离设置验证界面逻辑，不启动 Bot。
@@ -82,6 +96,9 @@ open "build/release-1.6/Orca Dashboard.app"
 - `Sources/DashboardCore.swift`：模型、只读 CLI、并发采集、离线快照和完成状态机。
 - `Sources/EdgeDock.swift`：四边定位、尺寸、任务状态和 10 秒隐藏计时。
 - `Sources/DashboardApp.swift`：原生悬浮窗、把手动效、菜单、设置、结果管理。
+- `Sources/DashboardInteraction.swift`、`Sources/InteractionView.swift`：待处理请求、表单和显式提交模型。
+- `Sources/orca-interaction.cjs`：使用 stdin 接收输入的窄接口桥，校验当前请求和提交回执。
+- `Tests/InteractionTests.cjs`：隔离 RPC 测试，不连接真实 Orca，也不批准任何权限。
 - `Sources/DashboardStats.swift`：Token、额度和任务统计解析与采集。
 - `Sources/StatsView.swift`：可视化统计页。
 - `Sources/orca-stats.cjs`：只读统计 RPC 桥。
