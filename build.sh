@@ -8,13 +8,16 @@ xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx13.0 \
   "$ROOT/Sources/EdgeDock.swift" "$ROOT/Sources/DashboardCore.swift" "$ROOT/Sources/DashboardStats.swift" "$ROOT/Sources/StatsView.swift" "$ROOT/Sources/DashboardApp.swift" \
   -framework AppKit -framework SwiftUI -framework Charts -o "$APP/Contents/MacOS/OrcaDashboard"
 cp "$ROOT/Sources/orca-stats.cjs" "$APP/Contents/Resources/orca-stats.cjs"
+xcrun swift "$ROOT/tools/make-icon.swift" "$ROOT/Assets/IconArtwork.png" "$ROOT/build/AppIcon.iconset"
+iconutil -c icns "$ROOT/build/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 /usr/bin/python3 - "$APP/Contents/Info.plist" <<'PY'
 import plistlib,sys
 with open(sys.argv[1], 'wb') as f:
     plistlib.dump({
         'CFBundleName':'Orca Dashboard', 'CFBundleDisplayName':'Orca Dashboard',
         'CFBundleIdentifier':'dev.orca.fleet-dashboard', 'CFBundleExecutable':'OrcaDashboard',
-        'CFBundlePackageType':'APPL', 'CFBundleVersion':'7', 'CFBundleShortVersionString':'1.6.0',
+        'CFBundlePackageType':'APPL', 'CFBundleVersion':'8', 'CFBundleShortVersionString':'1.6.0',
+        'CFBundleIconFile':'AppIcon',
         'LSMinimumSystemVersion':'13.0', 'LSUIElement':True, 'NSHighResolutionCapable':True,
         'NSPrincipalClass':'NSApplication'
     }, f)

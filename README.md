@@ -86,7 +86,9 @@ open "build/release-1.6/Orca Dashboard.app"
 - `Sources/StatsView.swift`：可视化统计页。
 - `Sources/orca-stats.cjs`：只读统计 RPC 桥。
 - `Tests/CoreTests.swift`、`Tests/fake-orca.py`：隔离回归测试。
-- `build.sh`：可复现编译与测试。
+- `Assets/IconArtwork.png`：原创青绿色虎鲸应用图标素材。
+- `tools/make-icon.swift`：使用系统 AppKit 生成多分辨率圆角图标，构建时由 iconutil 打包为 ICNS。
+- `build.sh`：可复现编译与测试，自动嵌入应用图标。
 - `tools/secret_gate.py`：独立凭据检查，可运行 `python3 tools/secret_gate.py --staged`；兼容 Git pre-push 输入，检查新增提交历史。错误信息仅显示位置和规则，不输出凭据值。
 
 ## 已知限制
