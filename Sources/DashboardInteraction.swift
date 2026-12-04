@@ -71,8 +71,8 @@ enum InteractionRules {
         var result: [InteractionTarget] = []; var seen = Set<String>()
         for host in snapshot.hosts where host.reachable {
             for w in host.workspaces {
-                for agent in w.allAgents where agent.activity == .attention || agent.replyNeeded {
-                    let target = InteractionTarget(host:host.name,sessionId:agent.id,name:w.bot ?? agent.name,workspace:w.name,replyPreview:agent.replyNeeded ? String(agent.reply.suffix(2200)) : "",replyHint:agent.replyNeeded)
+                for agent in w.allAgents where agent.activity == .attention && !snapshot.needsYou.contains(where: { $0.host == host.name && $0.chatId == agent.id }) {
+                    let target = InteractionTarget(host:host.name,sessionId:agent.id,name:w.bot ?? agent.name,workspace:w.name)
                     if seen.insert(target.id).inserted { result.append(target) }
                 }
             }

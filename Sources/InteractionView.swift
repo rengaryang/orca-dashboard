@@ -9,15 +9,22 @@ struct InteractionView: View {
             HStack {
                 Label("需要你处理",systemImage:"hand.raised.fill").font(.system(size:13,weight:.semibold)).foregroundStyle(.orange)
                 Spacer()
-                Button("刷新") { model.refreshInteractions() }.disabled(model.interactionLoading)
+                Button("刷新") { model.refresh(force:true); model.refreshInteractions() }.disabled(model.refreshing || model.interactionLoading)
             }
-            Text("仅在你选择并提交后答复。权限确认不会使用文字回复代替。")
+            Text("Bot 需要你事项以 Orca 当前状态为准；不会根据历史聊天推测。")
                 .font(.system(size:10)).foregroundStyle(.secondary)
-            if model.interactionLoading { ProgressView().controlSize(.small) }
-            if model.interactions.isEmpty && !model.interactionLoading {
-                Text("暂无需要确认或输入的会话").foregroundStyle(.secondary).padding(.vertical,22)
+            ForEach(model.snapshot.needsYou) { item in
+                NeedsYouItemView(model:model,item:item).id(item.changeKey)
             }
-            ForEach(model.interactions) { session in
+            ForEach(model.snapshot.needsYouErrors,id:\.self) { error in
+                Text(error).font(.system(size:10)).foregroundStyle(.orange)
+            }
+            if model.interactionLoading { ProgressView().controlSize(.small) }
+            if model.snapshot.needsYou.isEmpty && model.interactions.isEmpty && !model.interactionLoading && model.snapshot.needsYouErrors.isEmpty {
+                Text("暂无需要你事项或确认请求").foregroundStyle(.secondary).padding(.vertical,22)
+            }
+            if !model.interactions.isEmpty { Text("会话输入 / 工具请求（与 Bot 事项分开）").font(.system(size:11,weight:.semibold)) }
+            ForEach(model.interactions.filter { s in !model.snapshot.needsYou.contains { $0.host == s.target.host && $0.chatId == s.target.sessionId } }) { session in
                 VStack(alignment:.leading,spacing:9) {
                     HStack {
                         Circle().fill(.orange).frame(width:6,height:6)
@@ -26,10 +33,6 @@ struct InteractionView: View {
                         Text(session.target.host).font(.system(size:9)).foregroundStyle(.secondary)
                     }
                     Text(session.target.workspace).font(.system(size:10)).foregroundStyle(.secondary)
-                    if session.target.replyHint {
-                        Text("可能待回复 · 根据最新回复识别，非正式权限选项").font(.system(size:10,weight:.medium)).foregroundStyle(.orange)
-                        Text(safeConversationText(session.target.replyPreview)).font(.system(size:11)).textSelection(.enabled)
-                    }
                     if session.compatibility == "agent-send" {
                         Text("兼容会话回复 · 不支持在此审批工具权限").font(.system(size:10)).foregroundStyle(.secondary)
                     }

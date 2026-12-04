@@ -177,20 +177,31 @@ import CoreGraphics
         check((payload["target"] as? [String:Any])?["sessionId"] as? String == "fixture","send binds exact session")
         check(payload["fence"] as? Int == 2 && payload["operationId"] as? String != nil,"operation identity and authority")
         check(!String(describing:payload).contains("terminal send"),"no guessed terminal inputs")
-        check(ReplyNeedDetector.needsReply(String(repeating:"已完成分析。",count:200) + "需要你点头才动，授权已经在 item 上等你选。"),"approval request at long reply tail detected")
-        check(ReplyNeedDetector.needsReply("要不要清掉？等你确认再动。"),"plain confirmation detected")
-        check(!ReplyNeedDetector.needsReply("两个版本均已完成，测试通过。"),"completed summary not waiting")
-        check(!ReplyNeedDetector.needsReply("无需补充。等你指令。"),"idle invitation not waiting")
-        check(!ReplyNeedDetector.needsReply("示例：\n```\n请你确认是否授权\n```\n以上为示例。"),"code examples do not raise hint")
-        check(ReplyNeedDetector.currentReply(["state":"done","entries":[["kind":"message","role":"assistant","text":"是否继续？"],["kind":"message","role":"user","text":"已确认"]]]) == nil,"user reply suppresses previous assistant question")
-        check(ReplyNeedDetector.currentReply(["state":"working","entries":[["kind":"message","role":"assistant","text":"是否继续？"]]]) == nil,"running round ignores old question")
-        var replySnapshot = eventSnapshot
-        replySnapshot.hosts[0].error = nil
-        replySnapshot.hosts[0].workspaces[0].agents[0].replyNeeded = true
-        replySnapshot.hosts[0].workspaces[0].agents[0].reply = "要不要继续？等你确认。"
-        check(replySnapshot.botActivity(activeBot) == .attention,"done bot remains visible when question awaits")
-        check(InteractionRules.targets(replySnapshot).first?.replyHint == true,"done session in pending list")
-        check(HandleActivity.from(replySnapshot) == .waiting,"done reply hint marks edge handle waiting")
+        var historicalSnapshot = eventSnapshot
+        historicalSnapshot.hosts[0].error = nil
+        historicalSnapshot.hosts[0].workspaces[0].agents[0].replyNeeded = true
+        historicalSnapshot.hosts[0].workspaces[0].agents[0].reply = "要不要继续？等你确认。"
+        check(historicalSnapshot.botActivity(activeBot) != .attention,"historical text never marks bot as needs you")
+        check(InteractionRules.targets(historicalSnapshot).isEmpty,"historical question not in current pending list")
+        check(HandleActivity.from(historicalSnapshot) != .waiting,"historical text does not animate waiting handle")
+        let ownerID = activeBot.id.components(separatedBy:":").last!
+        let nowMS = Date().timeIntervalSince1970*1000
+        var itemRow:[String:Any] = ["uid":"fixture-item","number":3,"owner":["botId":ownerID],"title":"Fixture needs you","status":"needs_you","chat":["id":"live"],"version":3,"lastEventId":"e35","lastActivityAt":nowMS,"question":["eventId":"e34","text":"Current context, not prior transcript","decisions":[["question":"Which step?","replies":[["label":"First option","recommended":true],["label":"Second option","recommended":false]]]]]]
+        let currentItems = try NeedsYouParser.parse(["items":[itemRow]],bot:activeBot)
+        check(currentItems.count == 1,"only authoritative needs_you item")
+        check(currentItems[0].context == "Current context, not prior transcript","exact issue context shown")
+        check(currentItems[0].decisions.first?.question == "Which step?" && currentItems[0].decisions.first?.replies.count == 2,"actual decision and options retained")
+        historicalSnapshot.needsYou = currentItems
+        check(historicalSnapshot.botActivity(activeBot) == .attention,"actual needs you item shows bot")
+        check(HandleActivity.from(historicalSnapshot) == .waiting,"actual item marks handle waiting")
+        itemRow["status"] = "done"
+        check(try NeedsYouParser.parse(["items":[itemRow]],bot:activeBot).isEmpty,"closed historical item hidden")
+        itemRow["status"] = "working"
+        check(try NeedsYouParser.parse(["items":[itemRow]],bot:activeBot).isEmpty,"already replied item hidden")
+        itemRow["status"] = "needs_you"; itemRow["snoozedUntil"] = nowMS+60000
+        check(try NeedsYouParser.parse(["items":[itemRow]],bot:activeBot).isEmpty,"snoozed needs you excluded")
+        itemRow["snoozedUntil"] = NSNull(); itemRow["lastActivityAt"] = nowMS-6*86400000
+        check(try NeedsYouParser.parse(["items":[itemRow]],bot:activeBot).isEmpty,"stale needs you excluded")
         let compatibleSession = InteractionSession(target:target,supported:true,epoch:"compat",fence:1,canSend:true,waitingKey:"hash",compatibility:"agent-send")
         let compatiblePayload = InteractionBridge.payload(session:compatibleSession,text:"fixture reply")
         check(compatiblePayload["requestId"] is String && compatiblePayload["compatibility"] as? String == "agent-send","compatible submit has stable receipt id")
