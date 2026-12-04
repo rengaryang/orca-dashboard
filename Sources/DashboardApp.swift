@@ -449,7 +449,7 @@ struct DashboardView: View {
         HStack(spacing:7) {
             Image(systemName:"circle.hexagongrid.fill").font(.system(size:17)).foregroundStyle(accent)
             VStack(alignment:.leading,spacing:3) {
-                Text("ORCA 1.7").font(.system(size:11,weight:.bold,design:.rounded)).tracking(1.7)
+                Text("ORCA 1.7.1").font(.system(size:11,weight:.bold,design:.rounded)).tracking(1.7)
                 Text(summary).font(.system(size:9)).foregroundStyle(muted).lineLimit(1)
             }.frame(maxWidth:.infinity,alignment:.leading).overlay(DragHandle())
             Menu {
@@ -483,6 +483,18 @@ struct DashboardView: View {
     private var footer: some View {
         HStack { Text(model.refreshing ? "同步中…" : "同步 " + ago(model.snapshot.completedAt)).font(.system(size:9)).foregroundStyle(muted); Spacer(); Text("手动交互").font(.system(size:9)).foregroundStyle(muted); SmallButton(icon:"arrow.clockwise",label:"立即刷新") { model.refresh(force:true) } }.padding(.horizontal,11).frame(height:30)
     }
+}
+final class HoverHostingView: NSHostingView<DashboardView> {
+    var hoverChanged: ((Bool) -> Void)?
+    private var hoverArea: NSTrackingArea?
+    override func updateTrackingAreas() {
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        super.updateTrackingAreas()
+        let area = NSTrackingArea(rect:.zero,options:[.mouseEnteredAndExited,.activeAlways,.inVisibleRect],owner:self,userInfo:nil)
+        addTrackingArea(area); hoverArea = area
+    }
+    override func mouseEntered(with event:NSEvent) { hoverChanged?(true) }
+    override func mouseExited(with event:NSEvent) { hoverChanged?(false) }
 }
 final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -575,7 +587,9 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         panel.title = "Orca Dashboard"; panel.delegate = self; panel.isReleasedWhenClosed = false
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true; panel.hidesOnDeactivate = false
         panel.level = .floating; panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
-        panel.contentView = NSHostingView(rootView:DashboardView(model:model,hide:{ [weak self] in self?.hideWindow(showHandle:true) }))
+        let hosting = HoverHostingView(rootView:DashboardView(model:model,hide:{ [weak self] in self?.hideWindow(showHandle:true) }))
+        hosting.hoverChanged = { [weak self] _ in self?.syncAutoHideProtection() }
+        panel.contentView = hosting
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:1440,height:900)
         var origin = NSPoint(x:screen.maxX - 336,y:screen.maxY - 72)
         if let saved = UserDefaults.standard.string(forKey:"panelFrame") {
@@ -586,14 +600,7 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         model.onWindowChange = { [weak self] in self?.updateWindow() }
         model.onCompletion = { [weak self] in self?.revealWindow(completion:true) }
         model.onAttention = { [weak self] in self?.revealWindow(completion:true) }
-        model.onInteractionEditing = { [weak self] editing in
-            guard let self else { return }
-            self.popupTimer?.invalidate(); self.popupTimer = nil
-            if editing { self.edgeState.hideAt = nil }
-            else if self.panel.isVisible && self.edgeState.edge != nil {
-                self.edgeState.hideAt = Date().addingTimeInterval(10); self.schedulePopupHide()
-            }
-        }
+        model.onInteractionEditing = { [weak self] _ in self?.syncAutoHideProtection() }
         handlePanel = FloatingPanel(contentRect:NSRect(x:0,y:0,width:12,height:56),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         handlePanel.title = "Orca 边缘把手"; handlePanel.isOpaque = false; handlePanel.backgroundColor = .clear
         handlePanel.hidesOnDeactivate = false; handlePanel.isReleasedWhenClosed = false
@@ -654,6 +661,7 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         panel.level = model.pinned ? .floating : .normal
         panel.setFrame(rect,display:true); panel.contentView?.frame = NSRect(origin:.zero,size:rect.size)
         positioning = false; edgeState.anchorFrame = rect; rememberScreen(screen); saveVisibleAnchor()
+        syncAutoHideProtection()
     }
     private func positionHandle(screen: NSScreen) {
         guard let edge = edgeState.edge else { return }
@@ -674,15 +682,27 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         popupTimer?.invalidate(); popupTimer = nil
         edgeState.reveal(now:Date(),completion:completion)
         handlePanel.orderOut(nil); syncHandle(visible:false); updateWindow(); panel.orderFrontRegardless() // no activate or makeKey
+        syncAutoHideProtection()
+    }
+    private func syncAutoHideProtection() {
+        guard panel != nil else { return }
+        let now = Date()
+        edgeState.setHover(panel.isVisible && panel.frame.contains(NSEvent.mouseLocation),now:now)
+        edgeState.setInteraction(model.editingInteraction || !model.interactionSending.isEmpty,now:now)
         schedulePopupHide()
     }
     private func schedulePopupHide() {
-        if model.editingInteraction || !model.interactionSending.isEmpty { edgeState.hideAt = nil; return }
+        popupTimer?.invalidate(); popupTimer = nil
         guard let deadline = edgeState.hideAt else { return }
         popupTimer = Timer.scheduledTimer(withTimeInterval:max(0.01,deadline.timeIntervalSinceNow),repeats:false) { [weak self] _ in
             guard let self else { return }
-            if self.model.editingInteraction || !self.model.interactionSending.isEmpty { self.edgeState.hideAt = nil; return }
-            if self.edgeState.tick(now:Date()) { self.hideWindow(showHandle:true) }
+            // Recheck actual pointer position at expiry, including windows shown
+            // or resized beneath a stationary cursor and inactive panels.
+            let now = Date()
+            self.edgeState.setHover(self.panel.isVisible && self.panel.frame.contains(NSEvent.mouseLocation),now:now)
+            self.edgeState.setInteraction(self.model.editingInteraction || !self.model.interactionSending.isEmpty,now:now)
+            if self.edgeState.tick(now:now) { self.hideWindow(showHandle:true) }
+            else { self.schedulePopupHide() }
         }
         if let popupTimer { RunLoop.main.add(popupTimer,forMode:.common) }
     }
@@ -697,7 +717,11 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
         guard let screen = screenForAnchor() else { return }
         rememberScreen(screen); edgeState.dragged(frame:panel.frame,screen:screen.visibleFrame)
         saveVisibleAnchor()
-        if edgeState.hidden { hideWindow(showHandle:true) } else { updateWindow() }
+        if edgeState.hidden {
+            if panel.frame.contains(NSEvent.mouseLocation) {
+                edgeState.reveal(now:Date(),completion:false); updateWindow()
+            } else { hideWindow(showHandle:true) }
+        } else { updateWindow() }
     }
     @objc private func screenChanged() {
         guard let screen = screenForAnchor() else { return }; rememberScreen(screen)
@@ -716,6 +740,7 @@ final class AppDelegate: NSObject,NSApplicationDelegate,NSWindowDelegate {
     @objc func openAll() { model.openAll(); revealWindow(completion:false) }
     @objc func refresh() {
         model.cleanupExpired(); model.refresh(force:true)
+        syncAutoHideProtection()
         if edgeState.tick(now:Date()) { hideWindow(showHandle:true) }
     }
     @objc func quit() { NSApp.terminate(nil) }

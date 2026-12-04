@@ -30,6 +30,21 @@ struct EdgeDockState {
     var anchorFrame: CGRect?
     var hidden = false
     var hideAt: Date?
+    private(set) var autoHideArmed = false
+    private(set) var hoverProtected = false
+    private(set) var interactionProtected = false
+    mutating func setHover(_ hovering: Bool,now:Date) {
+        guard hoverProtected != hovering else { return }
+        hoverProtected = hovering; reconcileProtection(now:now)
+    }
+    mutating func setInteraction(_ editing: Bool,now:Date) {
+        guard interactionProtected != editing else { return }
+        interactionProtected = editing; reconcileProtection(now:now)
+    }
+    private mutating func reconcileProtection(now:Date) {
+        guard autoHideArmed,!hidden else { return }
+        hideAt = hoverProtected || interactionProtected ? nil : now.addingTimeInterval(Self.popupSeconds)
+    }
     static let threshold: CGFloat = 20
     static let popupSeconds: TimeInterval = 10
     static func nearestEdge(frame: CGRect,screen: CGRect,onlyNear: Bool) -> DockEdge? {
@@ -61,16 +76,17 @@ struct EdgeDockState {
     mutating func dragged(frame: CGRect,screen: CGRect) {
         edge = Self.nearestEdge(frame:frame,screen:screen,onlyNear:true)
         anchorFrame = Self.fitted(frame:frame,screen:screen,edge:edge)
-        hidden = edge != nil; hideAt = nil
+        hidden = edge != nil; hideAt = nil; autoHideArmed = false
     }
     mutating func reveal(now: Date,completion: Bool) {
         hidden = false
-        hideAt = completion || edge != nil ? now.addingTimeInterval(Self.popupSeconds) : nil
+        autoHideArmed = completion || edge != nil
+        hideAt = autoHideArmed && !hoverProtected && !interactionProtected ? now.addingTimeInterval(Self.popupSeconds) : nil
     }
     mutating func tick(now: Date) -> Bool {
-        guard !hidden,let at = hideAt, now >= at else { return false }
-        hidden = true; hideAt = nil; return true
+        guard !hidden,!hoverProtected,!interactionProtected,let at = hideAt, now >= at else { return false }
+        hidden = true; hideAt = nil; autoHideArmed = false; return true
     }
-    mutating func beginDrag() { edge = nil; hidden = false; hideAt = nil }
-    mutating func manualHide() { hidden = true; hideAt = nil }
+    mutating func beginDrag() { edge = nil; hidden = false; hideAt = nil; autoHideArmed = false }
+    mutating func manualHide() { hidden = true; hideAt = nil; autoHideArmed = false; hoverProtected = false }
 }

@@ -17,7 +17,7 @@ with open(sys.argv[1], 'wb') as f:
     plistlib.dump({
         'CFBundleName':'Orca Dashboard', 'CFBundleDisplayName':'Orca Dashboard',
         'CFBundleIdentifier':'dev.orca.fleet-dashboard', 'CFBundleExecutable':'OrcaDashboard',
-        'CFBundlePackageType':'APPL', 'CFBundleVersion':'9', 'CFBundleShortVersionString':'1.7.0',
+        'CFBundlePackageType':'APPL', 'CFBundleVersion':'10', 'CFBundleShortVersionString':'1.7.1',
         'CFBundleIconFile':'AppIcon',
         'LSMinimumSystemVersion':'13.0', 'LSUIElement':True, 'NSHighResolutionCapable':True,
         'NSPrincipalClass':'NSApplication'
