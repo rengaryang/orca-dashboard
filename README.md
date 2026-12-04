@@ -1,0 +1,99 @@
+# Orca Dashboard
+
+适用于 [Orca](https://github.com/stablyai/orca) 的 macOS 原生桌面悬浮仪表盘。默认只显示进行中的 Bot，完成时自动展示结果；支持贴边隐藏、动态把手、结果清理和可视化统计。
+
+**当前版本：1.6.0。** 这是独立 SwiftUI / AppKit 应用，不是 Orca 官方产品，也不是已经发布的 Orca 插件。
+
+## 功能
+
+- **紧凑监控**：无任务时显示 320 × 56 pt 状态条；执行或等待输入时显示最近提问与回复。
+- **完成提醒**：观察到任务完成后自动展开结果，不抢输入焦点；10 秒后再次隐藏，新结果重置倒计时。
+- **贴边隐藏**：拖动标题区，松开时距离屏幕可用区域任意一边不超过 20 pt，自动隐藏，只保留边缘把手。
+- **动态把手**：执行中显示绿色呼吸与流光；等待输入显示橙色呼吸；空闲或未同步时保持静态。遵循系统“减少动态效果”。
+- **把手尺寸**：小 8 × 40 pt、标准 12 × 56 pt、大 18 × 80 pt。右键把手、Control+点击、窗口菜单或菜单栏均可调整，并保存选择。
+- **结果清理**：多选、全选、一键清空；可选保留 30 分钟、1 小时或 24 小时后自动清理，默认关闭。只清理仪表盘卡片，不删除 Orca 对话或工作区。
+- **统计仪表**：额度环形仪表、Bot 实时状态、工作项分类条；有效数据可用时展示 Token 总量、趋势及模型分布。
+- **真实数据优先**：未采集、不支持、不可读取的数据完全隐藏，不显示占位卡或虚假的零值。
+- **隐私保护**：不展示 SOUL 职责描述；显示最近对话时对疑似凭据进行打码。
+
+## 要求
+
+- Apple Silicon Mac，macOS 13 及以上。
+- 已安装并运行 Orca；CLI 能从 `/usr/local/bin/orca`、`/opt/homebrew/bin/orca` 或 `~/.local/bin/orca` 找到。
+- 编译需要 Xcode 或相应的 Swift 工具链和 macOS SDK。
+- 用量统计桥目前假设 Orca 安装在 `/Applications/Orca.app`。
+
+本项目只使用系统框架，无 npm 或第三方 Swift 包依赖。
+
+## 构建与运行
+
+```sh
+chmod +x build.sh Tests/fake-orca.py
+./build.sh
+open "build/release-1.6/Orca Dashboard.app"
+```
+
+构建脚本编译应用、执行核心与行为测试，并使用本机 ad-hoc 签名。应用未经 Apple 公证，也不会自动安装到 Applications 或添加登录项。
+
+每次升级先退出旧仪表盘再打开新版本。结果卡片仅保存在当前进程内存，退出会清空卡片，**不会删除 Orca 原始对话**。
+
+## 使用
+
+- 拖动顶部 ORCA 标题区移动窗口；箭头展开/收起。
+- 贴边隐藏后点击把手唤回；右键把手选择尺寸。
+- 菜单栏图标提供显示/隐藏、查看全部、尺寸设置、刷新和退出。
+- 完成结果保留到已读或清理；隐藏本身不会清理结果。
+- 从把手唤回的贴边窗口同样显示 10 秒后隐藏。开始拖动会取消此次倒计时；拖离边缘恢复普通悬浮状态。
+
+## 数据来源与口径
+
+状态和最近对话通过 Orca 只读 CLI 获取，本机及已保存远程环境均按各自主机查询：
+
+- `status`
+- `environment list`
+- `bot list`
+- `bot chats`
+- `worktree ps --limit 200`
+- 完成时 `agent read --limit 100`
+- 统计时 `bot work list`
+
+统计桥使用已安装 Orca 的 RuntimeClient，调用只读 `usage.call` / `getSnapshot` 和 `accounts.list`，不自动开启 Token 采集、不强制刷新第三方额度、不读取或复制凭据。
+
+- Token 范围为 Orca 归属记录，可选择近 7/30/90 天或全部时间。
+- Claude 的输入、输出与独立缓存列相加；Codex/OpenCode/Muse 使用上游 `totalTokens`，缓存与推理子集不重复累计。
+- 额度是**账户/提供商共享窗口**，不是单模型专属额度；显示快照与重置时间。
+- Bot 工作项统计是 Orca 保留的全部工作项，不受 Token 日期选择影响，也不等于全部聊天轮次。
+- 状态默认每 5 秒轮询，统计页按需查询、最多每 60 秒更新。查询超时可能延长实际周期。
+- 离线保留运行期间的上次快照，不将上次执行状态冒充实时执行。
+- 不读取完整终端输出；普通对话摘要可能被上游截断。
+
+## 诊断
+
+```sh
+"build/release-1.6/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --check
+"build/release-1.6/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --check-stats
+"build/release-1.6/Orca Dashboard.app/Contents/MacOS/OrcaDashboard" --test-behavior
+```
+
+诊断入口打印数据覆盖，不输出凭据或完整聊天正文。`--test-behavior` 使用隔离设置验证界面逻辑，不启动 Bot。
+
+## 代码结构
+
+- `Sources/DashboardCore.swift`：模型、只读 CLI、并发采集、离线快照和完成状态机。
+- `Sources/EdgeDock.swift`：四边定位、尺寸、任务状态和 10 秒隐藏计时。
+- `Sources/DashboardApp.swift`：原生悬浮窗、把手动效、菜单、设置、结果管理。
+- `Sources/DashboardStats.swift`：Token、额度和任务统计解析与采集。
+- `Sources/StatsView.swift`：可视化统计页。
+- `Sources/orca-stats.cjs`：只读统计 RPC 桥。
+- `Tests/CoreTests.swift`、`Tests/fake-orca.py`：隔离回归测试。
+- `build.sh`：可复现编译与测试。
+- `tools/secret_gate.py`：独立凭据检查，可运行 `python3 tools/secret_gate.py --staged`；兼容 Git pre-push 输入，检查新增提交历史。错误信息仅显示位置和规则，不输出凭据值。
+
+## 已知限制
+
+- Orca 插件和内部 RuntimeClient 接口可能随版本变化；统计桥对安装版本存在兼容性依赖，失败项会隐藏。
+- 某些运行提供商没有 Orca Token 采集支持，不能从上下文长度推算累计用量。
+- 完成提醒依赖应用运行期间的可观测状态或回复变化，可能遗漏极短任务或未运行期间的任务。
+- 当前贴边状态不跨应用重启保存；可见位置和把手尺寸会保存。
+- 多显示器、全屏与休眠组合仍需更多端到端测试。
+- 疑似凭据打码是防护措施，不保证识别所有敏感文本；请避免在桌面共享时展开敏感对话。

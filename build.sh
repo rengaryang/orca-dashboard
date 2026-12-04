@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+ls -ld "$ROOT" "$ROOT/Sources" "$ROOT/Tests" >/dev/null
+mkdir -p "$ROOT/build/release-1.6/Orca Dashboard.app/Contents/MacOS" "$ROOT/build/release-1.6/Orca Dashboard.app/Contents/Resources"
+APP="$ROOT/build/release-1.6/Orca Dashboard.app"
+xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx13.0 \
+  "$ROOT/Sources/EdgeDock.swift" "$ROOT/Sources/DashboardCore.swift" "$ROOT/Sources/DashboardStats.swift" "$ROOT/Sources/StatsView.swift" "$ROOT/Sources/DashboardApp.swift" \
+  -framework AppKit -framework SwiftUI -framework Charts -o "$APP/Contents/MacOS/OrcaDashboard"
+cp "$ROOT/Sources/orca-stats.cjs" "$APP/Contents/Resources/orca-stats.cjs"
+/usr/bin/python3 - "$APP/Contents/Info.plist" <<'PY'
+import plistlib,sys
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump({
+        'CFBundleName':'Orca Dashboard', 'CFBundleDisplayName':'Orca Dashboard',
+        'CFBundleIdentifier':'dev.orca.fleet-dashboard', 'CFBundleExecutable':'OrcaDashboard',
+        'CFBundlePackageType':'APPL', 'CFBundleVersion':'7', 'CFBundleShortVersionString':'1.6.0',
+        'LSMinimumSystemVersion':'13.0', 'LSUIElement':True, 'NSHighResolutionCapable':True,
+        'NSPrincipalClass':'NSApplication'
+    }, f)
+PY
+codesign --force --sign - "$APP"
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx13.0 \
+  "$ROOT/Sources/EdgeDock.swift" "$ROOT/Sources/DashboardCore.swift" "$ROOT/Sources/DashboardStats.swift" "$ROOT/Tests/CoreTests.swift" \
+  -o "$ROOT/build/CoreTests"
+"$ROOT/build/CoreTests" "$ROOT/Tests/fake-orca.py"
+"$APP/Contents/MacOS/OrcaDashboard" --test-behavior
+printf '\nBuilt: %s\n' "$APP"

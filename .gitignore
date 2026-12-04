@@ -1,0 +1,19 @@
+# Generated applications, tests and build output
+/build/
+*.app/
+*.zip
+*.dmg
+
+# macOS and editor files
+.DS_Store
+*.swp
+*.swo
+
+# Local data and credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Machine-specific validation notes (not part of public source)
+/验证记录.md
